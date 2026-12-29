@@ -42,58 +42,113 @@ const fn saturating_shr_mask(offset: u32) -> Bitmap {
     !Bitmap::MAX.unbounded_shr(offset)
 }
 
+#[inline(always)]
+fn classify_block_16(block: &[u8; 16]) -> (u16, u16, u16, u16) {
+    let mut chars = 0u16;
+    let mut newlines = 0u16;
+    let mut tabs = 0u16;
+    let mut chars_utf16 = 0u16;
+
+    for index in 0..16 {
+        let byte = block[index];
+        chars |= (is_utf8_char_boundary(byte) as u16) << index;
+        newlines |= ((byte == b'\n') as u16) << index;
+        tabs |= ((byte == b'\t') as u16) << index;
+        // byte >= 240 when we are at the first byte of a 4-byte UTF-8 code point
+        // (U+010000 or greater), which encodes as two 16-bit code units in UTF-16.
+        chars_utf16 |= ((byte >= 240) as u16) << index;
+    }
+
+    (chars, newlines, tabs, chars_utf16)
+}
+
+#[inline(always)]
+fn classify_block_8(block: &[u8; 8]) -> (u8, u8, u8, u8) {
+    let mut chars = 0u8;
+    let mut newlines = 0u8;
+    let mut tabs = 0u8;
+    let mut chars_utf16 = 0u8;
+
+    for index in 0..8 {
+        let byte = block[index];
+        chars |= (is_utf8_char_boundary(byte) as u8) << index;
+        newlines |= ((byte == b'\n') as u8) << index;
+        tabs |= ((byte == b'\t') as u8) << index;
+        chars_utf16 |= ((byte >= 240) as u8) << index;
+    }
+
+    (chars, newlines, tabs, chars_utf16)
+}
+
+#[inline(always)]
+fn build_bitmaps<const BYTES: usize>(
+    bytes: &[u8],
+) -> ([u8; BYTES], [u8; BYTES], [u8; BYTES], [u8; BYTES]) {
+    let mut chars_bytes = [0u8; BYTES];
+    let mut newlines_bytes = [0u8; BYTES];
+    let mut tabs_bytes = [0u8; BYTES];
+    let mut chars_utf16_bytes = [0u8; BYTES];
+
+    // Fixed-width 16-byte and 8-byte blocks let LLVM lower the per-lane comparisons
+    // directly to SIMD movemask/pairwise-add instructions without unsafe intrinsics.
+    let (chunks_16, remainder) = bytes.as_chunks::<16>();
+    for (chunk_index, block) in chunks_16.iter().enumerate() {
+        let (chars, newlines, tabs, chars_utf16) = classify_block_16(block);
+        let offset = chunk_index * 2;
+        chars_bytes[offset..offset + 2].copy_from_slice(&chars.to_le_bytes());
+        newlines_bytes[offset..offset + 2].copy_from_slice(&newlines.to_le_bytes());
+        tabs_bytes[offset..offset + 2].copy_from_slice(&tabs.to_le_bytes());
+        chars_utf16_bytes[offset..offset + 2].copy_from_slice(&chars_utf16.to_le_bytes());
+    }
+
+    let mut byte_offset = chunks_16.len() * 2;
+    let (chunks_8, tail) = remainder.as_chunks::<8>();
+    if let Some(block) = chunks_8.first() {
+        let (chars, newlines, tabs, chars_utf16) = classify_block_8(block);
+        chars_bytes[byte_offset] = chars;
+        newlines_bytes[byte_offset] = newlines;
+        tabs_bytes[byte_offset] = tabs;
+        chars_utf16_bytes[byte_offset] = chars_utf16;
+        byte_offset += 1;
+    }
+
+    if !tail.is_empty() {
+        let mut chars = 0u8;
+        let mut newlines = 0u8;
+        let mut tabs = 0u8;
+        let mut chars_utf16 = 0u8;
+
+        for (index, &byte) in tail.iter().enumerate() {
+            chars |= (is_utf8_char_boundary(byte) as u8) << index;
+            newlines |= ((byte == b'\n') as u8) << index;
+            tabs |= ((byte == b'\t') as u8) << index;
+            chars_utf16 |= ((byte >= 240) as u8) << index;
+        }
+
+        chars_bytes[byte_offset] = chars;
+        newlines_bytes[byte_offset] = newlines;
+        tabs_bytes[byte_offset] = tabs;
+        chars_utf16_bytes[byte_offset] = chars_utf16;
+    }
+
+    (chars_bytes, newlines_bytes, tabs_bytes, chars_utf16_bytes)
+}
+
 impl Chunk {
     pub const MASK_BITS: usize = Bitmap::BITS as usize;
 
     #[inline(always)]
     pub fn new(text: &str) -> Self {
-        let text = {
-            let mut buf = ArrayString::new();
-            buf.push_str(text).unwrap();
-            buf
-        };
+        let mut buf = ArrayString::new();
+        buf.push_str(text).unwrap();
 
-        const CHUNK_SIZE: usize = 8;
-
-        let mut chars_bytes = [0; MAX_BASE / CHUNK_SIZE];
-        let mut newlines_bytes = [0; MAX_BASE / CHUNK_SIZE];
-        let mut tabs_bytes = [0; MAX_BASE / CHUNK_SIZE];
-        let mut chars_utf16_bytes = [0; MAX_BASE / CHUNK_SIZE];
-
-        let mut chunk_ix = 0;
-
-        let mut bytes = text.as_bytes();
-        while !bytes.is_empty() {
-            let (chunk, rest) = bytes.split_at(bytes.len().min(CHUNK_SIZE));
-            bytes = rest;
-
-            let mut chars = 0;
-            let mut newlines = 0;
-            let mut tabs = 0;
-            let mut chars_utf16 = 0;
-
-            for (ix, &b) in chunk.iter().enumerate() {
-                chars |= (is_utf8_char_boundary(b) as u8) << ix;
-                newlines |= ((b == b'\n') as u8) << ix;
-                tabs |= ((b == b'\t') as u8) << ix;
-                // b >= 240 when we are at the first byte of the 4 byte encoded
-                // utf-8 code point (U+010000 or greater) it means that it would
-                // be encoded as two 16-bit code units in utf-16
-                chars_utf16 |= ((b >= 240) as u8) << ix;
-            }
-
-            chars_bytes[chunk_ix] = chars;
-            newlines_bytes[chunk_ix] = newlines;
-            tabs_bytes[chunk_ix] = tabs;
-            chars_utf16_bytes[chunk_ix] = chars_utf16;
-
-            chunk_ix += 1;
-        }
+        let (chars_bytes, newlines_bytes, tabs_bytes, chars_utf16_bytes) =
+            build_bitmaps::<{ MAX_BASE / 8 }>(text.as_bytes());
 
         let chars = Bitmap::from_le_bytes(chars_bytes);
 
         Chunk {
-            text,
+            text: buf,
             chars,
             chars_utf16: (Bitmap::from_le_bytes(chars_utf16_bytes) << 1) | chars,
             newlines: Bitmap::from_le_bytes(newlines_bytes),
@@ -1245,5 +1300,111 @@ mod tests {
         // Row 1 starts at byte offset 4 ("de" is bytes 4..6), so the
         // clipped result must be 6, not 2.
         assert_eq!(slice.point_utf16_to_offset(PointUtf16::new(1, 99), true), 6,);
+    }
+
+    fn reference_bitmaps_u128(text: &str) -> (u128, u128, u128, u128) {
+        let mut chars = 0u128;
+        let mut chars_utf16 = 0u128;
+        let mut newlines = 0u128;
+        let mut tabs = 0u128;
+        for (index, character) in text.char_indices() {
+            chars |= 1u128 << index;
+            chars_utf16 |= 1u128 << index;
+            if character.len_utf16() == 2 {
+                chars_utf16 |= 1u128 << (index + 1);
+            }
+            if character == '\n' {
+                newlines |= 1u128 << index;
+            }
+            if character == '\t' {
+                tabs |= 1u128 << index;
+            }
+        }
+        (chars, chars_utf16, newlines, tabs)
+    }
+
+    #[test]
+    fn test_build_bitmaps_u128_all_lengths_and_boundaries() {
+        let assert_matches = |text: &str| {
+            let (chars_bytes, newlines_bytes, tabs_bytes, chars_utf16_bytes) =
+                build_bitmaps::<16>(text.as_bytes());
+            let chars = u128::from_le_bytes(chars_bytes);
+            let chars_utf16 = (u128::from_le_bytes(chars_utf16_bytes) << 1) | chars;
+            let newlines = u128::from_le_bytes(newlines_bytes);
+            let tabs = u128::from_le_bytes(tabs_bytes);
+            assert_eq!(
+                (chars, chars_utf16, newlines, tabs),
+                reference_bitmaps_u128(text),
+                "u128 bitmap mismatch for len={} text={:?}",
+                text.len(),
+                text
+            );
+        };
+
+        let pattern =
+            "a\nb\tc\0defghijklm\n\tNOPQRSTUVWXYZ0123456789!@#$%^&*()-_=+[]{};:'\",.<>/?\n\t";
+        let repeated = pattern.repeat(3);
+        for len in 0..=128 {
+            assert_matches(&repeated[..len]);
+        }
+
+        // Exercise every UTF-8 byte-width and special-character boundary across every offset
+        // including 16-byte block seams, 8-byte remainder seams, and 1..7-byte tails.
+        for character in [
+            '\0',
+            '\t',
+            '\n',
+            ' ',
+            'A',
+            '\x7f',
+            'é',
+            'Ω',
+            '€',
+            '\u{FFFF}',
+            '\u{10000}',
+            '😀',
+            '\u{10FFFF}',
+        ] {
+            let char_len = character.len_utf8();
+            for offset in 0..=(128 - char_len) {
+                let mut text = "x".repeat(offset);
+                text.push(character);
+                assert_matches(&text);
+            }
+        }
+
+        assert_matches(&"😀".repeat(32));
+        assert_matches(&"中".repeat(42));
+        assert_matches(&"α".repeat(64));
+        assert_matches(&"\n".repeat(128));
+        assert_matches(&"\t".repeat(128));
+        assert_matches(&"\0".repeat(128));
+    }
+
+    #[test]
+    fn test_chunk_new_all_lengths_and_boundaries() {
+        let assert_chunk_exact = |text: &str| {
+            let chunk = Chunk::new(text);
+            let (chars, chars_utf16, newlines, tabs) = reference_bitmaps_u128(text);
+            assert_eq!(chunk.chars, chars as Bitmap);
+            assert_eq!(chunk.chars_utf16, chars_utf16 as Bitmap);
+            assert_eq!(chunk.newlines, newlines as Bitmap);
+            assert_eq!(chunk.tabs, tabs as Bitmap);
+            verify_chunk(chunk.as_slice(), text);
+        };
+
+        let pattern = "a\nb\tc\0d\ne\tfghijk";
+        for len in 0..=MAX_BASE {
+            assert_chunk_exact(&pattern[..len]);
+        }
+
+        for character in ['\0', '\t', '\n', 'é', '\u{FFFF}', '\u{10000}', '😀'] {
+            let char_len = character.len_utf8();
+            for offset in 0..=(MAX_BASE - char_len) {
+                let mut text = "x".repeat(offset);
+                text.push(character);
+                assert_chunk_exact(&text);
+            }
+        }
     }
 }
